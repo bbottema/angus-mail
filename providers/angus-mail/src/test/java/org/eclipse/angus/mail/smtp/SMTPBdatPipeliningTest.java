@@ -26,10 +26,15 @@ import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -124,6 +129,98 @@ public class SMTPBdatPipeliningTest {
                     .filter(s -> s.startsWith("BDAT ")).count());
             assertFalse(peer.commands.stream().anyMatch(s -> s.endsWith(" LAST")));
         }
+    }
+
+    @Test(timeout = 15000)
+    public void testSlowMessageSourceDoesNotConsumeReadTimeout() throws Exception {
+        try (Exchange e = new Exchange(1, 2)) {
+            e.properties.setProperty("mail.smtp.timeout", "1000");
+            prepareStream(e, () -> Thread.sleep(1200));
+            e.send();
+            assertEquals(250, e.transport.getLastReturnCode());
+            assertTrue(e.handler.commands.contains("BDAT 2 LAST"));
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void testMissingChunkReplyStillTimesOut() throws Exception {
+        // Withhold replies beyond the sender's window.
+        ChunkHandler peer = new ChunkHandler(17, 20);
+        try (Exchange e = new Exchange(1, false, peer)) {
+            e.properties.setProperty("mail.smtp.timeout", "1000");
+            e.properties.setProperty("mail.smtp.chunksize", "256");
+            e.connect(null);
+            prepare(e, peer, 256, 17);
+            Throwable failure = assertThrows(MessagingException.class, e::send);
+            while (failure.getCause() != null)
+                failure = failure.getCause();
+            assertTrue(failure instanceof SocketTimeoutException);
+            assertFalse(e.transport.isConnected());
+            assertFalse(peer.commands.stream().anyMatch(s -> s.endsWith(" LAST")));
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void testShutdownDuringNextChunkWrite() throws Exception {
+        CountDownLatch replied = new CountDownLatch(1);
+        GatedHandler peer = new GatedHandler(2, new int[]{2}) {
+            @Override
+            public void bdat(String line) throws IOException {
+                readBdatMessage(256, false);
+                println("421 Closing");
+                replied.countDown();
+            }
+        };
+        try (Exchange e = new Exchange(1, false, peer)) {
+            ObservedTransport transport = prepareStream(e,
+                    () -> assertTrue(replied.await(5, TimeUnit.SECONDS)));
+            MessagingException ex = assertThrows(MessagingException.class, e::send);
+            assertEquals(421, transport.getLastReturnCode());
+            assertEquals("421 Closing", transport.getLastServerResponse().trim());
+            assertTrue(ex.getNextException().getMessage().contains("421 Closing"));
+            assertFalse(transport.lastAttempted);
+            assertFalse(transport.isConnected());
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void testMessageFailureClosesTransport() throws Exception {
+        try (Exchange e = new Exchange(1, 2)) {
+            MessagingException failure = new MessagingException("Cannot serialize message");
+            ObservedTransport transport = prepareStream(e, () -> { throw failure; });
+            assertSame(failure, assertThrows(MessagingException.class, e::send));
+            // close() must not try to send QUIT on the aborted socket.
+            transport.close();
+            assertFalse(transport.lastAttempted);
+        }
+    }
+
+    @FunctionalInterface
+    private interface BetweenChunks {
+        void run() throws InterruptedException, MessagingException;
+    }
+
+    private ObservedTransport prepareStream(Exchange e, BetweenChunks action)
+            throws Exception {
+        e.properties.setProperty("mail.smtp.chunksize", "256");
+        ObservedTransport transport = new ObservedTransport(e.session());
+        e.connect(transport);
+        e.message = new MimeMessage(e.message) {
+            @Override
+            public void writeTo(OutputStream out, String[] ignore)
+                    throws IOException, MessagingException {
+                byte[] chunk = "x".repeat(256).getBytes(StandardCharsets.US_ASCII);
+                out.write(chunk);
+                try {
+                    action.run();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(ex);
+                }
+                out.write(chunk);
+            }
+        };
+        return transport;
     }
 
     // Keep leading dots and choose the exact number of bytes in LAST.

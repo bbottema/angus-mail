@@ -3009,8 +3009,16 @@ public class SMTPTransport extends Transport {
         } catch (IOException | MessagingException | RuntimeException | Error ex) {
             // A partial chunk cannot be followed by RSET. Keep the original
             // failure and close rather than guessing how much was written.
-            if (bdatReplies != null)
+            if (bdatReplies != null) {
                 bdatReplies.finish(false, ex);
+                // A message producer can fail without a nested IOException.
+                // Clear the transport state as well as aborting the socket.
+                try {
+                    closeConnection();
+                } catch (MessagingException closeEx) {
+                    ex.addSuppressed(closeEx);
+                }
+            }
             throw ex;
         } finally {
             bdatReplies = null;
@@ -3799,12 +3807,25 @@ public class SMTPTransport extends Transport {
                 else if (bdatReplies != null)
                     bdatReplies.reserveChunk();
 
+                writeChunk(b, off, len, last);
+                checkChunkReplies(chunkRepliesDue(), null);
+            } catch (MessagingException mex) {
+                throw new IOException("BDAT write exception", mex);
+            }
+        }
+
+        private void writeChunk(byte[] b, int off, int len, boolean last)
+                throws IOException, MessagingException {
+            try {
                 sendCommand("BDAT " + len + (last ? " LAST" : ""));
                 out.write(b, off, len);
                 out.flush();
-                checkChunkReplies(chunkRepliesDue());
-            } catch (MessagingException mex) {
-                throw new IOException("BDAT write exception", mex);
+            } catch (IOException | MessagingException ex) {
+                // A 421 for an earlier chunk can abort this write. Report
+                // queued replies without waiting for bytes we may not have sent.
+                if (bdatReplies != null)
+                    checkChunkReplies(bdatReplies.queued(), ex);
+                throw ex;
             }
         }
 
@@ -3813,7 +3834,7 @@ public class SMTPTransport extends Transport {
                 return;
             // Subclasses may mark the message as possibly accepted as soon
             // as they see the LAST command. Check earlier replies first.
-            checkChunkReplies(bdatReplies.outstanding());
+            checkChunkReplies(bdatReplies.outstanding(), null);
             bdatReplies.finish(true, null);
             bdatReplies = null;
         }
@@ -3826,11 +3847,11 @@ public class SMTPTransport extends Transport {
             return outstanding >= bdatWindowSize() ? outstanding : bdatReplies.queued();
         }
 
-        private void checkChunkReplies(int count)
+        private void checkChunkReplies(int count, Exception writeFailure)
                 throws IOException, MessagingException {
             for (int i = 0; i < count; i++) {
                 if (readServerResponse() != 250)
-                    throw new IOException(lastServerResponse);
+                    throw new IOException(lastServerResponse, writeFailure);
             }
         }
     }

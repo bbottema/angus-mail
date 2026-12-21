@@ -63,12 +63,12 @@ final class SMTPReplyCollector implements SocketFetcher.Connection.Input {
 
     // Reserve one reply at a time because the message is streamed.
     void reserveChunk() {
-        int count = outstanding();
-        if (count >= MAX_COMMANDS)
+        if (outstanding() >= MAX_COMMANDS)
             throw new IllegalStateException("Too many outstanding SMTP replies");
-        if (count == 0)
-            connection.setInputHandler(this);
         pending++;
+        // Restart the read deadline after the application produced this
+        // chunk, even if earlier replies are still waiting in the socket.
+        connection.setInputHandler(this);
     }
 
     // A reply still counts against the window until the transport checks it.
